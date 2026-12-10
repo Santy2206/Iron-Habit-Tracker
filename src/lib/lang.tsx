@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useSyncExternalStore } from "react";
 
 export type Lang = "en" | "es";
 
@@ -42,12 +42,17 @@ export function useLang(): Lang {
   return l;
 }
 
-/** t(en, es) — English default; pass the Spanish string to translate. */
+/** t(en, es) — English default; pass the Spanish string to translate. `t` is
+ *  memoized so it stays referentially stable across renders — callbacks and
+ *  effects that list it as a dependency must not refire every render. */
 export function useT() {
   const l = useLang();
-  return {
-    lang: l,
-    locale: l === "es" ? "es-CO" : "en-US",
-    t: (en: string, es?: string) => (l === "es" ? (es ?? en) : en),
-  };
+  return useMemo(
+    () => ({
+      lang: l,
+      locale: l === "es" ? ("es-CO" as const) : ("en-US" as const),
+      t: (en: string, es?: string) => (l === "es" ? (es ?? en) : en),
+    }),
+    [l],
+  );
 }

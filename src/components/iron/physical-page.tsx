@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CartesianGrid,
   Line,
@@ -19,6 +19,7 @@ import {
   toISODay,
 } from "@/lib/diet-engine";
 import { createClient } from "@/lib/supabase/client";
+import { readJsonCache, writeJsonCache } from "@/lib/local-cache";
 import type { WeightEntry } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useT } from "@/lib/lang";
@@ -86,8 +87,23 @@ function Segmented<T extends string>({
   );
 }
 
+const AUTO_SYNC_COOLDOWN_MS = 10 * 60_000;
+let lastAutoSync = 0;
+
+/** Races a request against a timeout so a hung call can't spin forever. */
+function withTimeout<T>(p: PromiseLike<T>, ms: number): Promise<T> {
+  return Promise.race([
+    Promise.resolve(p),
+    new Promise<T>((_, reject) => setTimeout(() => reject(new Error("timeout")), ms)),
+  ]);
+}
+
 export function PhysicalPage({ userId }: { userId: string }) {
   const { t, locale } = useT();
+  const tRef = useRef(t);
+  useEffect(() => {
+    tRef.current = t;
+  });
   const supabase = useMemo(() => createClient(), []);
   const [entries, setEntries] = useState<WeightEntry[]>([]);
   const [mode, setMode] = useState<Mode>("Month");
@@ -99,30 +115,62 @@ export function PhysicalPage({ userId }: { userId: string }) {
   const [busy, setBusy] = useState(false);
   const [today] = useState(() => new Date());
   const todayIso = toISODay(today);
+  const cacheKey = `iron:weight_entries:${userId}`;
 
+  const hasData = useRef(false);
   const load = useCallback(async () => {
-    const { data } = await supabase
-      .from("weight_entries")
-      .select("entry_date,weight_lb,source")
-      .order("entry_date");
-    setEntries((data as WeightEntry[] | null) ?? []);
-  }, [supabase]);
+    let data = null as { entry_date: string; weight_lb: number; source: string }[] | null;
+    let error: { message: string } | null = null;
+    const query = () =>
+      supabase.from("weight_entries").select("entry_date,weight_lb,source").order("entry_date");
+    try {
+      ({ data, error } = await withTimeout(query(), 20_000));
+    } catch {
+      // Cold-started PostgREST can stall the first request — retry once.
+      try {
+        ({ data, error } = await withTimeout(query(), 20_000));
+      } catch {
+        error = { message: "request timed out" };
+      }
+    }
+    // Keep the last good snapshot on transient errors — never blank the grid.
+    // An empty reply with no error is what RLS returns when the request went out
+    // without a valid JWT (token refresh in flight) — never let it wipe good data.
+    if (!error && data && (data.length > 0 || !hasData.current)) {
+      hasData.current = data.length > 0;
+      setEntries(data as WeightEntry[]);
+      writeJsonCache(cacheKey, data);
+      setMsg((m) => (m?.startsWith(tRef.current("Couldn't load weight data", "No se pudieron cargar los datos")) ? null : m));
+    } else if (error) setMsg(`${tRef.current("Couldn't load weight data", "No se pudieron cargar los datos")}: ${error.message}`);
+  }, [supabase, cacheKey]);
 
+  const reloadTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
+    const cached = readJsonCache<WeightEntry[]>(cacheKey);
+    if (cached?.length) {
+      hasData.current = true;
+      queueMicrotask(() => setEntries(cached));
+    }
     // eslint-disable-next-line react-hooks/set-state-in-effect -- async data fetch; setState happens after await
     void load();
+    const scheduleReload = () => {
+      // gfit-sync upserts ~1 row/day -> realtime burst; coalesce into one reload
+      if (reloadTimer.current) clearTimeout(reloadTimer.current);
+      reloadTimer.current = setTimeout(() => void load(), 400);
+    };
     const ch = supabase
       .channel("physical-weight")
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "weight_entries" },
-        () => void load(),
+        scheduleReload,
       )
       .subscribe();
     return () => {
+      if (reloadTimer.current) clearTimeout(reloadTimer.current);
       void supabase.removeChannel(ch);
     };
-  }, [load, supabase]);
+  }, [load, supabase, cacheKey]);
 
   const daily = useMemo(() => {
     const m: Record<string, number> = {};
@@ -156,37 +204,64 @@ export function PhysicalPage({ userId }: { userId: string }) {
     if (!w || w <= 0) return;
     setBusy(true);
     setMsg(null);
+    // Write-through: update UI + cache immediately, upsert in the background.
+    const prev = entries;
+    const next: WeightEntry[] = [
+      ...prev.filter((e) => e.entry_date !== todayIso),
+      { entry_date: todayIso, weight_lb: w, source: "manual" as const },
+    ].sort((a, b) => a.entry_date.localeCompare(b.entry_date));
+    setEntries(next);
+    writeJsonCache(cacheKey, next);
+    setTodayWeight("");
     const { error } = await supabase.from("weight_entries").upsert({
       user_id: userId,
       entry_date: todayIso,
       weight_lb: w,
       source: "manual",
     });
-    if (error) setMsg(`${t("Couldn't save", "No se pudo guardar")}: ${error.message}`);
-    else setTodayWeight("");
+    if (error) {
+      setEntries(prev);
+      writeJsonCache(cacheKey, prev);
+      setTodayWeight(String(w));
+      setMsg(`${t("Couldn't save", "No se pudo guardar")}: ${error.message}`);
+    }
     setBusy(false);
   }
 
+  const syncing = useRef(false);
   const syncFit = useCallback(
     async (quiet = false) => {
-      setBusy(true);
-      if (!quiet) setMsg(null);
-      const { data, error } = await supabase.functions.invoke("gfit-sync");
-      const reason = data?.reason as string | undefined;
-      if (error || data?.ok === false)
-        setMsg(
-          `${t("Couldn't sync", "No se pudo sincronizar")}${reason ? ` (${reason})` : ""} — ${t("check that the Fitness API is enabled in Google Cloud.", "revisa que la Fitness API esté habilitada en Google Cloud.")}`,
-        );
-      else if (!quiet || (data?.imported ?? 0) > 0)
-        setMsg(`${data?.imported ?? 0} ${t("records synced from Google Fit.", "registros de Google Fit.")}`);
-      setBusy(false);
+      if (syncing.current) return;
+      syncing.current = true;
+      if (!quiet) {
+        setBusy(true);
+        setMsg(null);
+      }
+      const { data, error } = await withTimeout(supabase.functions.invoke("gfit-sync"), 90_000)
+        .catch((e: Error) => ({ data: null, error: e }));
+      const failed = !!error || data?.ok === false;
+      const t = tRef.current;
+      if (failed) {
+        if (!quiet) {
+          const reason = (data?.reason ?? (error as Error | null)?.message) as string | undefined;
+          setMsg(
+            `${t("Couldn't sync", "No se pudo sincronizar")}${reason ? ` (${reason})` : ""} — ${t("check that the Fitness API is enabled in Google Cloud.", "revisa que la Fitness API esté habilitada en Google Cloud.")}`,
+          );
+        }
+      } else {
+        lastAutoSync = Date.now();
+        if (!quiet) setMsg(`${data?.imported ?? 0} ${t("records synced from Google Fit.", "registros de Google Fit.")}`);
+      }
+      syncing.current = false;
+      if (!quiet) setBusy(false);
     },
-    [supabase, t],
+    [supabase],
   );
 
   // Auto-sync Google Fit on open so today's weigh-in shows up without a click.
   useEffect(() => {
-    const id = setTimeout(() => void syncFit(true), 0);
+    if (Date.now() - lastAutoSync < AUTO_SYNC_COOLDOWN_MS) return;
+    const id = setTimeout(() => void syncFit(true), 1500);
     return () => clearTimeout(id);
   }, [syncFit]);
 
