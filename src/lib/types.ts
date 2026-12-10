@@ -78,7 +78,7 @@ export interface WeightEntry {
   source: "manual" | "gfit" | "imported";
 }
 
-export type DietPhase = "cut" | "bulk";
+export type DietPhase = "cut" | "bulk" | "maintenance";
 
 export interface DietSettings {
   user_id: string;
@@ -117,6 +117,7 @@ export interface Account {
   id: string;
   name: string;
   role: "operating" | "credit" | "savings";
+  statement_day?: number | null;
 }
 
 export interface Category {
@@ -142,6 +143,7 @@ export interface Transaction {
   budget_month?: string;
   label?: string | null;
   original_amount?: number | null;
+  dedupe_hash?: string | null;
 }
 
 export interface Debt {
@@ -186,6 +188,9 @@ export interface MonthlyCommitment {
   expected_amount: number;
   sort_order: number;
   counts_as_savings: boolean;
+  active: boolean;
+  account_id?: string | null;
+  month_offset?: number | null;
 }
 
 export interface SavingsProgressRow {

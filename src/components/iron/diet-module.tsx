@@ -29,13 +29,16 @@ import {
   isPendingReevaluation,
   latestBodyweight,
   parseDay,
+  PROTEIN_DEFAULT_PER_LB,
   ratesSinceChange,
   recommend,
   targetRateLbs,
   toISODay,
+  validateTargets,
   type Recommendation,
 } from "@/lib/diet-engine";
 import { createClient } from "@/lib/supabase/client";
+import { readJsonCache, writeJsonCache } from "@/lib/local-cache";
 import {
   DEFAULT_DIET,
   type DietHistoryEntry,
@@ -83,16 +86,62 @@ function normalizeDraft(
   return out;
 }
 
+function draftFromSettings(s: DietSettings, entries: WeightEntry[]): DietDraft {
+  const dailyMap: Record<string, number> = {};
+  for (const e of entries) dailyMap[e.entry_date] = e.weight_lb;
+  const curBw = latestBodyweight(dailyMap, computeWeeklyAverages(dailyMap));
+  return normalizeDraft(
+    {
+      phase: s.phase,
+      calorie_intake: String(s.calorie_intake),
+      protein_g: String(s.protein_g),
+      carbs_g: String(s.carbs_g),
+      fat_g: String(s.fat_g),
+      protein_per_lb: String(s.protein_per_lb),
+    },
+    s.fat_g,
+    curBw
+  );
+}
+
+function dedupeHistory(rows: DietHistoryEntry[]): DietHistoryEntry[] {
+  const seen = new Set<string>();
+  return rows.filter((r) => {
+    const k = `${r.changed_on}|${r.phase}|${Math.round(r.calorie_intake)}|${Math.round(r.protein_g)}|${Math.round(r.carbs_g)}|${Math.round(r.fat_g)}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
 const STATUS_META = {
   on_track: { label: "On track", color: "#429a8e" },
   too_slow: { label: "Too slow", color: "#e0a458" },
   too_fast: { label: "Too fast", color: "#ca4d31" },
+  losing: { label: "Losing", color: "#e0a458" },
+  gaining: { label: "Gaining", color: "#e0a458" },
 } as const;
+
+/** Races a request against a timeout so a hung call can't load forever. */
+function withTimeout<T>(p: PromiseLike<T>, ms: number): Promise<T> {
+  return Promise.race([
+    Promise.resolve(p),
+    new Promise<T>((_, reject) => setTimeout(() => reject(new Error("timeout")), ms)),
+  ]);
+}
 
 export function DietModule({ userId }: { userId: string }) {
   const { t, locale } = useT();
   const statusLabel = (s: keyof typeof STATUS_META) =>
-    s === "on_track" ? t("On track", "En ritmo") : s === "too_slow" ? t("Too slow", "Muy lento") : t("Too fast", "Muy rápido");
+    s === "on_track"
+      ? t("On track", "En ritmo")
+      : s === "too_slow"
+        ? t("Too slow", "Muy lento")
+        : s === "too_fast"
+          ? t("Too fast", "Muy rápido")
+          : s === "losing"
+            ? t("Losing weight", "Bajando de peso")
+            : t("Gaining weight", "Subiendo de peso");
   const supabase = useMemo(() => createClient(), []);
   const [settings, setSettings] = useState<DietSettings | null>(null);
   const [history, setHistory] = useState<DietHistoryEntry[]>([]);
@@ -113,56 +162,85 @@ export function DietModule({ userId }: { userId: string }) {
   // true while the user has unsaved edits — keeps realtime reloads from
   // clobbering the draft targets
   const dirtyRef = useRef(false);
+  const cacheKey = `iron:diet:${userId}`;
 
   const load = useCallback(async () => {
-    const [{ data: ds }, { data: dh }, { data: we }] = await Promise.all([
-      supabase.from("diet_settings").select("*").eq("user_id", userId).maybeSingle(),
-      supabase
-        .from("diet_history")
-        .select("*")
-        .eq("user_id", userId)
-        .order("changed_on"),
-      supabase.from("weight_entries").select("entry_date,weight_lb,source"),
-    ]);
-    const s = (ds as DietSettings | null) ?? null;
-    setSettings(s);
-    const wEntries = (we as WeightEntry[] | null) ?? [];
-    setHistory((dh as DietHistoryEntry[] | null) ?? []);
-    setEntries(wEntries);
-    if (s && !dirtyRef.current) {
-      const dailyMap: Record<string, number> = {};
-      for (const e of wEntries) dailyMap[e.entry_date] = e.weight_lb;
-      const curBw = latestBodyweight(dailyMap, computeWeeklyAverages(dailyMap));
-      setForm(
-        normalizeDraft(
-          {
-            phase: s.phase,
-            calorie_intake: String(s.calorie_intake),
-            protein_g: String(s.protein_g),
-            carbs_g: String(s.carbs_g),
-            fat_g: String(s.fat_g),
-            protein_per_lb: String(s.protein_per_lb),
-          },
-          s.fat_g,
-          curBw
-        )
-      );
+    let ds = null as unknown, dh = null as unknown, we = null as unknown,
+      dsErr: { message: string } | null = null,
+      dhErr: { message: string } | null = null,
+      weErr: { message: string } | null = null;
+    const query = () =>
+      Promise.all([
+        supabase.from("diet_settings").select("*").eq("user_id", userId).maybeSingle(),
+        supabase
+          .from("diet_history")
+          .select("*")
+          .eq("user_id", userId)
+          .order("changed_on"),
+        supabase.from("weight_entries").select("entry_date,weight_lb,source"),
+      ]);
+    try {
+      let r;
+      try {
+        r = await withTimeout(query(), 20_000);
+      } catch {
+        // Cold-started PostgREST can stall the first request — retry once.
+        r = await withTimeout(query(), 20_000);
+      }
+      ds = r[0].data; dsErr = r[0].error;
+      dh = r[1].data; dhErr = r[1].error;
+      we = r[2].data; weErr = r[2].error;
+    } catch {
+      // timed out — keep last good data
+      dsErr = dhErr = weErr = { message: "request timed out" };
     }
-  }, [supabase, userId]);
+    // Keep the last good snapshot on transient errors — never blank the data.
+    const s = dsErr ? undefined : ((ds as DietSettings | null) ?? null);
+    if (!dsErr) setSettings(s ?? null);
+    if (weErr && dhErr) return;
+    const wEntries = weErr ? null : ((we as WeightEntry[] | null) ?? []);
+    if (!dhErr) setHistory(dedupeHistory((dh as DietHistoryEntry[] | null) ?? []));
+    if (!wEntries) return;
+    setEntries(wEntries);
+    if (s && !dirtyRef.current) setForm(draftFromSettings(s, wEntries));
+    if (!dsErr && !dhErr && !weErr)
+      writeJsonCache(cacheKey, { s, h: dh, e: wEntries });
+  }, [supabase, userId, cacheKey]);
 
+  const reloadTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
+    const cached = readJsonCache<{
+      s: DietSettings | null;
+      h: DietHistoryEntry[];
+      e: WeightEntry[];
+    }>(cacheKey);
+    if (cached) {
+      queueMicrotask(() => {
+        setSettings(cached.s ?? null);
+        setHistory(dedupeHistory(cached.h ?? []));
+        setEntries(cached.e ?? []);
+        if (cached.s && !dirtyRef.current)
+          setForm(draftFromSettings(cached.s, cached.e ?? []));
+      });
+    }
     // eslint-disable-next-line react-hooks/set-state-in-effect -- async data fetch; setState happens after await
     void load();
+    const scheduleReload = () => {
+      // realtime events arrive per upserted row; coalesce into one reload
+      if (reloadTimer.current) clearTimeout(reloadTimer.current);
+      reloadTimer.current = setTimeout(() => void load(), 400);
+    };
     const ch = supabase
       .channel("diet")
-      .on("postgres_changes", { event: "*", schema: "public", table: "weight_entries" }, () => void load())
-      .on("postgres_changes", { event: "*", schema: "public", table: "diet_settings" }, () => void load())
-      .on("postgres_changes", { event: "*", schema: "public", table: "diet_history" }, () => void load())
+      .on("postgres_changes", { event: "*", schema: "public", table: "weight_entries" }, scheduleReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "diet_settings" }, scheduleReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "diet_history" }, scheduleReload)
       .subscribe();
     return () => {
+      if (reloadTimer.current) clearTimeout(reloadTimer.current);
       void supabase.removeChannel(ch);
     };
-  }, [load, supabase]);
+  }, [load, supabase, cacheKey]);
 
   const daily = useMemo(() => {
     const m: Record<string, number> = {};
@@ -198,11 +276,22 @@ export function DietModule({ userId }: { userId: string }) {
       4,
   );
   const suggestion: Recommendation | null =
-    !pending && bw !== null && rate !== null && status !== null
+    !pending && bw !== null && rate !== null && status !== null && status !== "on_track"
       ? recommend(effective, bw, rate, trendIntake)
       : null;
 
+  const violations = validateTargets(
+    {
+      calories: num(form.calorie_intake),
+      protein_g: num(form.protein_g),
+      fat_g: fatVal,
+      carbs_g: carbsAuto,
+    },
+    bw,
+  );
+
   async function save(targets?: Partial<Omit<DietSettings, "user_id">>) {
+    if (!targets && violations.length) return;
     const next = {
       phase: form.phase,
       calorie_intake: num(form.calorie_intake),
@@ -257,9 +346,9 @@ export function DietModule({ userId }: { userId: string }) {
 
   function edit(patch: (f: DietDraft) => DietDraft) {
     dirtyRef.current = true;
-    setForm((f) =>
-      normalizeDraft(patch(f), settings?.fat_g ?? DEFAULT_DIET.fat_g, bw)
-    );
+    // edits are never silently adjusted — guideline breaks are flagged and
+    // block saving instead (see `violations`)
+    setForm((f) => patch(f));
   }
 
   return (
@@ -363,6 +452,8 @@ export function DietModule({ userId }: { userId: string }) {
             >
               {form.phase === "cut" ? (
                 <TrendingDown className="size-3.5" />
+              ) : form.phase === "maintenance" ? (
+                <Equal className="size-3.5" />
               ) : (
                 <TrendingUp className="size-3.5" />
               )}
@@ -437,15 +528,18 @@ export function DietModule({ userId }: { userId: string }) {
                   type="button"
                   variant="ghost"
                   size="icon-sm"
-                  title={t("Reset to default (1.15)", "Volver al default (1.15)")}
+                  title={t(
+                    `Reset to default (${PROTEIN_DEFAULT_PER_LB[form.phase]})`,
+                    `Volver al default (${PROTEIN_DEFAULT_PER_LB[form.phase]})`,
+                  )}
                   disabled={!editing}
                   onClick={() =>
                     edit((f) => ({
                       ...f,
-                      protein_per_lb: String(DEFAULT_DIET.protein_per_lb),
+                      protein_per_lb: String(PROTEIN_DEFAULT_PER_LB[f.phase]),
                       protein_g: bw
                         ? String(
-                            Math.round(DEFAULT_DIET.protein_per_lb * bw),
+                            Math.round(PROTEIN_DEFAULT_PER_LB[f.phase] * bw),
                           )
                         : f.protein_g,
                     }))
@@ -456,6 +550,39 @@ export function DietModule({ userId }: { userId: string }) {
               </div>
             </Field>
           </div>
+          {editing && violations.length > 0 && bw !== null && (
+            <div className="rounded-md border border-amber-500/50 bg-amber-500/10 p-2 text-xs text-amber-300">
+              <p className="mb-1 font-medium">
+                {t("These targets break the minimum guidelines — fix them to save:", "Estos objetivos rompen las guías mínimas — corrígelos para guardar:")}
+              </p>
+              <ul className="list-disc pl-4">
+                {violations.includes("protein") && (
+                  <li>
+                    {t(
+                      `Protein ${Math.round(num(form.protein_g))} g is under the minimum of ${Math.ceil(bw)} g (1 g per lb).`,
+                      `Proteína ${Math.round(num(form.protein_g))} g está bajo el mínimo de ${Math.ceil(bw)} g (1 g por lb).`,
+                    )}
+                  </li>
+                )}
+                {violations.includes("fat") && (
+                  <li>
+                    {t(
+                      `Fat ${Math.round(fatVal)} g is under the minimum of ${Math.ceil(bw * 0.3)} g (0.3 g per lb). Change it in Settings.`,
+                      `Grasa ${Math.round(fatVal)} g está bajo el mínimo de ${Math.ceil(bw * 0.3)} g (0.3 g por lb). Cámbiala en Settings.`,
+                    )}
+                  </li>
+                )}
+                {violations.includes("carbs") && (
+                  <li>
+                    {t(
+                      `Carbs would be ${Math.round(carbsAuto)} g (${Math.round(((carbsAuto * 4) / Math.max(1, num(form.calorie_intake))) * 100)}% of calories); the minimum is 35% (${Math.ceil((0.35 * num(form.calorie_intake)) / 4)} g). Raise calories or lower protein.`,
+                      `Los carbs serían ${Math.round(carbsAuto)} g (${Math.round(((carbsAuto * 4) / Math.max(1, num(form.calorie_intake))) * 100)}% de las calorías); el mínimo es 35% (${Math.ceil((0.35 * num(form.calorie_intake)) / 4)} g). Sube las calorías o baja la proteína.`,
+                    )}
+                  </li>
+                )}
+              </ul>
+            </div>
+          )}
           <div className="flex justify-end gap-2">
             {editing ? (
               <>
@@ -469,7 +596,7 @@ export function DietModule({ userId }: { userId: string }) {
                 >
                   {t("Cancel", "Cancelar")}
                 </Button>
-                <Button onClick={() => void save()} disabled={saving}>
+                <Button onClick={() => void save()} disabled={saving || violations.length > 0}>
                   {saving ? t("Saving…", "Guardando…") : t("Save targets", "Guardar objetivos")}
                 </Button>
               </>
@@ -573,7 +700,9 @@ export function DietModule({ userId }: { userId: string }) {
             <p className="text-sm text-muted-foreground">
               {pending
                 ? t("Reevaluation pending — at least 2 weeks of post-change data are needed.", "Reevaluación pendiente — se necesitan al menos 2 semanas de datos nuevos.")
-                : t("At least 2 weeks of averages are needed to recommend.", "Se necesitan al menos 2 semanas de promedios para recomendar.")}
+                : status === "on_track"
+                  ? t("On track — no change needed. A recommendation appears if your weekly rate leaves the target range.", "En ritmo — no hace falta cambiar nada. Aparece una recomendación si tu ritmo semanal sale del rango objetivo.")
+                  : t("At least 2 weeks of averages are needed to recommend.", "Se necesitan al menos 2 semanas de promedios para recomendar.")}
             </p>
           ) : (
             <div className="flex flex-wrap items-end gap-6">
@@ -650,13 +779,15 @@ export function DietModule({ userId }: { userId: string }) {
                         variant="outline"
                         className="w-full justify-center gap-1 capitalize"
                         style={{
-                          color: h.phase === "cut" ? "#e0a458" : "#3fb97f",
+                          color: h.phase === "cut" ? "#e0a458" : h.phase === "maintenance" ? "#429a8e" : "#3fb97f",
                           borderColor:
-                            (h.phase === "cut" ? "#e0a458" : "#3fb97f") + "66",
+                            (h.phase === "cut" ? "#e0a458" : h.phase === "maintenance" ? "#429a8e" : "#3fb97f") + "66",
                         }}
                       >
                         {h.phase === "cut" ? (
                           <TrendingDown className="size-3" />
+                        ) : h.phase === "maintenance" ? (
+                          <Equal className="size-3" />
                         ) : (
                           <TrendingUp className="size-3" />
                         )}

@@ -12,6 +12,7 @@ import {
 } from "recharts";
 import { RefreshCw } from "lucide-react";
 import { DietModule } from "@/components/iron/diet-module";
+import { MaintenanceView } from "@/components/iron/maintenance-view";
 import {
   computeWeeklyAverages,
   mondayOf,
@@ -36,7 +37,7 @@ const dayNames = (locale: string) =>
     new Date(2024, 0, 1 + i).toLocaleDateString(locale, { weekday: "short" }),
   );
 
-type Mode = "Month" | "Week" | "Chart" | "Diet";
+type Mode = "Month" | "Week" | "Chart" | "Maintenance" | "Diet";
 type Series = "Average" | "Daily";
 
 const RANGES: Record<string, number | null> = {
@@ -197,7 +198,9 @@ export function PhysicalPage({ userId }: { userId: string }) {
           ? series === "Average"
             ? t("Weekly Average Trend", "Tendencia del promedio semanal")
             : t("Daily Weight Trend", "Tendencia del peso diario")
-          : t("Diet", "Dieta");
+          : mode === "Maintenance"
+            ? t("Maintenance", "Mantenimiento")
+            : t("Diet", "Dieta");
 
   async function saveToday() {
     const w = parseFloat(todayWeight);
@@ -287,11 +290,12 @@ export function PhysicalPage({ userId }: { userId: string }) {
         <h1 className="text-xl font-bold text-[#e7e9ee]">{title}</h1>
         <div className="ml-auto">
           <Segmented<Mode>
-            options={["Month", "Week", "Chart", "Diet"]}
+            options={["Month", "Week", "Chart", "Maintenance", "Diet"]}
             labels={{
               Month: t("Month", "Mes"),
               Week: t("Week", "Semana"),
               Chart: t("Chart", "Gráfica"),
+              Maintenance: t("Maintenance", "Mantenimiento"),
               Diet: t("Diet", "Dieta"),
             } as Record<Mode, string>}
             value={mode}
@@ -347,6 +351,7 @@ export function PhysicalPage({ userId }: { userId: string }) {
           todayIso={todayIso}
         />
       )}
+      {mode === "Maintenance" && <MaintenanceView userId={userId} daily={daily} weekly={weekly} />}
       {mode === "Diet" && <DietModule userId={userId} />}
     </div>
   );
